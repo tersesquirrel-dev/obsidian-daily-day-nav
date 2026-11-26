@@ -118,22 +118,35 @@ module.exports = class DailyDayNavPlugin extends Plugin {
     return settings.format.split("/").pop();
   }
 
+  // Parse a daily note's date. The format may contain "/" segments
+  // (e.g. "YYYY/MM MMMM/YYYY-MM-DD dddd"), so match the path relative to
+  // the daily notes folder against the full format first, then fall back
+  // to the basename against the filename-only part.
+  parseDailyNoteDate(file, settings) {
+    const folderPath = normalizePath(settings.folder);
+    const prefix = folderPath ? folderPath + "/" : "";
+    if (prefix && !file.path.startsWith(prefix)) {
+      return null;
+    }
+
+    const relative = file.path
+      .slice(prefix.length)
+      .replace(new RegExp(`\\.${file.extension}$`), "");
+    let parsed = window.moment(relative, settings.format, true);
+    if (!parsed.isValid()) {
+      parsed = window.moment(
+        file.basename,
+        this.getFilenameFormat(settings),
+        true
+      );
+    }
+    return parsed.isValid() ? parsed.startOf("day") : null;
+  }
+
   getReferenceDate(settings) {
     const file = this.app.workspace.getActiveFile();
-    if (!file) {
-      return window.moment().startOf("day");
-    }
-
-    const folderPath = normalizePath(settings.folder);
-    if (!file.path.startsWith(folderPath + "/")) {
-      return window.moment().startOf("day");
-    }
-
-    const format = this.getFilenameFormat(settings);
-    const parsed = window.moment(file.basename, format, true);
-    return parsed.isValid()
-      ? parsed.startOf("day")
-      : window.moment().startOf("day");
+    const parsed = file ? this.parseDailyNoteDate(file, settings) : null;
+    return parsed ?? window.moment().startOf("day");
   }
 
   getAllDailyNotes(settings) {
@@ -145,14 +158,13 @@ module.exports = class DailyDayNavPlugin extends Plugin {
       return dailyNotes;
     }
 
-    const format = this.getFilenameFormat(settings);
     Vault.recurseChildren(folder, (note) => {
-      if (!(note instanceof TFile)) {
+      if (!(note instanceof TFile) || note.extension !== "md") {
         return;
       }
-      const parsed = window.moment(note.basename, format, true);
-      if (parsed.isValid()) {
-        dailyNotes[getDateUID(parsed.startOf("day"), "day")] = note;
+      const parsed = this.parseDailyNoteDate(note, settings);
+      if (parsed) {
+        dailyNotes[getDateUID(parsed, "day")] = note;
       }
     });
 
@@ -165,9 +177,23 @@ module.exports = class DailyDayNavPlugin extends Plugin {
     if (!parts.length) {
       return;
     }
-    const dir = joinPath(...parts);
-    if (!this.app.vault.getAbstractFileByPath(dir)) {
-      await this.app.vault.createFolder(dir);
+    // Create each missing level, since the format may add several
+    // nested folders (e.g. "2026/11 November").
+    let current = "";
+    for (const part of parts) {
+      if (!part) {
+        continue;
+      }
+      current = current ? `${current}/${part}` : part;
+      if (!this.app.vault.getAbstractFileByPath(current)) {
+        try {
+          await this.app.vault.createFolder(current);
+        } catch (error) {
+          if (!this.app.vault.getAbstractFileByPath(current)) {
+            throw error;
+          }
+        }
+      }
     }
   }
 
@@ -235,8 +261,9 @@ module.exports = class DailyDayNavPlugin extends Plugin {
   }
 
   async getDailyNotePath(date, settings) {
-    const filename = date.format(this.getFilenameFormat(settings));
-    const path = normalizePath(joinPath(settings.folder, `${filename}.md`));
+    // Use the full format so "/" segments become subfolders.
+    const relative = date.format(settings.format);
+    const path = normalizePath(joinPath(settings.folder, `${relative}.md`));
     await this.ensureParentFolder(path);
     return path;
   }
